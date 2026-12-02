@@ -1,168 +1,310 @@
-// Rakshak Firewall Edge Middleware (auto-installed)
-// Set RAKSHAK_INGEST_SECRET in Vercel Project Environment Variables.
+// middleware.js
+//
+// Place this file in the ROOT of your Vercel project.
+//
+// IMPORTANT:
+// This middleware contains your private Rakshak secret.
+// Never publish this file or expose the secret to the browser.
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|assets/|favicon.ico|robots.txt|sitemap.xml).*)"],
+  matcher: "/:path*",
 };
 
 const RAKSHAK_URL = "https://www.rakshakfirewall.com";
 const SITE_ID = "3f87f318-67e4-4ef4-af1f-49db79081ccd";
-const STATIC_ASSET_RE =
-  /\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|bmp|woff2?|ttf|otf|eot|txt)$/i;
-const CF_IPV4_CIDRS = [
-  [0xadf53000, 20],
-  [0x6715f400, 22],
-  [0x6716c800, 22],
-  [0x671f0400, 22],
-  [0x8d654000, 18],
-  [0x6ca2c000, 18],
-  [0xbe5df000, 20],
-  [0xbc726000, 20],
-  [0xc5eaf000, 22],
-  [0xc6298000, 17],
-  [0xa29e0000, 15],
-  [0x68100000, 13],
-  [0x68180000, 14],
-  [0xac400000, 13],
-  [0x83004800, 22],
-];
-const CF_V6_PREFIXES = ["2400:cb00:", "2606:4700:", "2803:f800:", "2405:b500:", "2405:8100:", "2a06:98c0:", "2c0f:f248:"];
+const INGEST_SECRET = "c665000ee34e43c28e199f89d678c1196b15e0898bc840a0b2369cac9b360ea2";
 
-function isCloudflarePeer(ip) {
-  if (!ip) return false;
-  const p = ip.split(".");
-  if (p.length === 4) {
-    let n = 0;
-    for (let i = 0; i < 4; i++) {
-      const v = Number(p[i]);
-      if (!Number.isInteger(v) || v < 0 || v > 255) return false;
-      n = ((n << 8) | v) >>> 0;
-    }
-    for (let j = 0; j < CF_IPV4_CIDRS.length; j++) {
-      const [net, bits] = CF_IPV4_CIDRS[j];
-      const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
-      if ((n & mask) === (net & mask)) return true;
-    }
-    return false;
-  }
-  const lower = ip.toLowerCase();
-  return CF_V6_PREFIXES.some((prefix) => lower.startsWith(prefix));
-}
-
-function hasTrustedCloudflareEdge(req) {
-  if (!req.headers.get("cf-ray")) return false;
-  const fwdFirst = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "";
-  const peerIp =
-    req.headers.get("x-real-ip")?.trim() ||
-    req.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim() ||
-    fwdFirst;
-  if (req.headers.get("x-vercel-id") || peerIp) {
-    return isCloudflarePeer(peerIp);
-  }
-  return true;
-}
-
-function escapeHtml(value) {
-  return String(value)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
-}
-
-function extractVisitorIp(req) {
-  const cfIp = req.headers.get("cf-connecting-ip")?.trim();
-  if (hasTrustedCloudflareEdge(req) && cfIp) {
-    return cfIp;
-  }
-  const fwd = req.headers.get("x-forwarded-for");
-  if (fwd) {
-    const first = fwd.split(",")[0]?.trim();
-    if (first) return first;
-  }
-  return req.headers.get("x-real-ip")?.trim() || cfIp || "";
-}
-
-export default async function middleware(req, ctx) {
-  const secret = process.env.RAKSHAK_INGEST_SECRET || "";
-  if (!secret) return new Response(null, { headers: { "x-middleware-next": "1" } });
-
+export default async function middleware(req) {
   const url = new URL(req.url);
-  if (
-    url.pathname.startsWith("/_next/static") ||
-    url.pathname.startsWith("/_next/image") ||
-    url.pathname.startsWith("/assets/") ||
-    STATIC_ASSET_RE.test(url.pathname)
-  ) {
-    return new Response(null, { headers: { "x-middleware-next": "1" } });
+
+  // -------------------------------------------------------
+  // Get visitor IP & geo (Cloudflare proxy or Vercel edge)
+  // -------------------------------------------------------
+
+  const cfIp = req.headers.get("cf-connecting-ip")?.trim() || "";
+  const hasCfEdge = Boolean(req.headers.get("cf-ray"));
+  const forwardedFor = req.headers.get("x-forwarded-for") || "";
+
+  const visitorIp =
+    (hasCfEdge && cfIp) ||
+    forwardedFor.split(",")[0].trim() ||
+    req.headers.get("x-real-ip")?.trim() ||
+    cfIp;
+
+  // If no visitor IP header is present,
+  // allow the request instead of breaking the website.
+  if (!visitorIp) {
+    return;
   }
 
-  const visitorIp = extractVisitorIp(req);
-  if (!visitorIp) return new Response(null, { headers: { "x-middleware-next": "1" } });
+  // -------------------------------------------------------
+  // Get visitor location information from edge headers
+  // -------------------------------------------------------
 
-  const hasCfEdge = hasTrustedCloudflareEdge(req);
   const visitorCountry =
     (hasCfEdge ? req.headers.get("cf-ipcountry") : "") ||
     req.headers.get("x-vercel-ip-country") ||
     "";
+
   const visitorCity =
     (hasCfEdge ? req.headers.get("cf-ipcity") : "") ||
     req.headers.get("x-vercel-ip-city") ||
     "";
 
-  let verdict = { blocked: false, message: "" };
+  // -------------------------------------------------------
+  // Rakshak Agent checks whether this visitor is blocked
+  // -------------------------------------------------------
+
+  let check = {
+    blocked: false,
+  };
+
   try {
-    const res = await fetch(`${RAKSHAK_URL}/api/public/check-ip`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-ingest-secret": secret,
-      },
-      body: JSON.stringify({
-        site_id: SITE_ID,
-        ip: visitorIp,
-        country: visitorCountry,
-        path: url.pathname + url.search,
-        method: req.method,
-      }),
-      cache: "no-store",
-      signal: AbortSignal.timeout(1500),
-    });
-    if (res.ok) {
-      verdict = await res.json();
+    const response = await fetch(
+      `${RAKSHAK_URL}/api/check-ip?site_id=${SITE_ID}&ip=${encodeURIComponent(visitorIp)}&country=${encodeURIComponent(visitorCountry)}`,
+      {
+        headers: {
+          "x-ingest-secret": INGEST_SECRET,
+        },
+        cache: "no-store",
+      }
+    );
+
+    if (response.ok) {
+      check = await response.json();
     }
-  } catch {
-    // Fail open if Rakshak times out or is unreachable.
-    return new Response(null, { headers: { "x-middleware-next": "1" } });
+  } catch (error) {
+    // Fail open:
+    // If Rakshak is temporarily unavailable,
+    // do not take the customer's website offline.
+    check = {
+      blocked: false,
+    };
   }
 
-  if (verdict?.blocked === true) {
-    const customMessage = verdict.message ? escapeHtml(String(verdict.message).slice(0, 300)) : "";
-    const html = `<!DOCTYPE html>
+  // -------------------------------------------------------
+  // ACTUAL BLOCKING
+  // -------------------------------------------------------
+
+  if (check.blocked === true) {
+    // Escape the custom message before placing it
+    // inside the HTML response.
+    const escapeHtml = (value) =>
+      String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+
+    const customMessage = check.message
+      ? escapeHtml(String(check.message).slice(0, 300))
+      : "";
+
+    const html = `
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta charset="UTF-8">
+
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1.0"
+  >
+
   <title>Access Restricted</title>
+
   <style>
-    body { margin: 0; font-family: system-ui, sans-serif; background: #09090b; color: #fafafa; display: grid; place-items: center; min-height: 100vh; padding: 1.5rem; }
-    main { max-width: 28rem; width: 100%; border: 1px solid #27272a; background: #18181b; border-radius: 0.75rem; padding: 2rem; text-align: center; }
-    h1 { font-size: 1.25rem; margin: 0.5rem 0; }
-    p { color: #a1a1aa; font-size: 0.9rem; line-height: 1.5; }
-    .msg { margin-top: 1rem; padding: 0.75rem; border-radius: 0.5rem; background: #27272a; color: #e4e4e7; font-size: 0.85rem; }
-    .brand { margin-top: 1.5rem; font-size: 0.75rem; color: #71717a; }
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      min-height: 100%;
+    }
+
+    body {
+      min-height: 100vh;
+
+      display: flex;
+      align-items: center;
+      justify-content: center;
+
+      padding: 24px;
+
+      background: #0b0f14;
+      color: #ffffff;
+
+      font-family:
+        Inter,
+        Arial,
+        Helvetica,
+        sans-serif;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 650px;
+
+      padding: 48px 32px;
+
+      text-align: center;
+
+      background: #111820;
+
+      border: 1px solid #293541;
+      border-radius: 20px;
+
+      box-shadow:
+        0 25px 80px rgba(0, 0, 0, 0.45);
+    }
+
+    .icon {
+      width: 72px;
+      height: 72px;
+
+      margin: 0 auto 24px;
+
+      display: flex;
+      align-items: center;
+      justify-content: center;
+
+      border-radius: 50%;
+
+      background: #1b2530;
+
+      font-size: 32px;
+    }
+
+    h1 {
+      margin: 0;
+
+      font-size: 30px;
+      font-weight: 700;
+
+      color: #ffffff;
+    }
+
+    .description {
+      margin: 14px auto 0;
+
+      max-width: 500px;
+
+      color: #9da9b6;
+
+      font-size: 15px;
+      line-height: 1.7;
+    }
+
+    .custom-message {
+      margin: 32px auto 0;
+
+      padding: 28px 24px;
+
+      border-radius: 8px;
+
+      background: #111827;
+
+      border: 1px solid #273449;
+
+      color: #ffffff;
+
+      font-size: 24px;
+      font-weight: 700;
+
+      line-height: 1.5;
+
+      word-break: break-word;
+
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    }
+
+    .default-message {
+      margin: 32px auto 0;
+
+      padding: 20px;
+
+      border-radius: 14px;
+
+      background: #151d26;
+
+      border: 1px solid #293541;
+
+      color: #c7d0da;
+
+      font-size: 16px;
+      line-height: 1.7;
+    }
+
+    .error-code {
+      margin-top: 28px;
+
+      color: #7f8b98;
+
+      font-size: 12px;
+      letter-spacing: 0.5px;
+    }
+
+    .brand {
+      margin-top: 18px;
+
+      color: #ffffff;
+
+      font-size: 13px;
+      font-weight: 600;
+    }
   </style>
 </head>
+
 <body>
-  <main>
-    <h1>Access Restricted</h1>
-    <p>Your request has been blocked by the website security system.</p>
-    ${customMessage ? `<div class="msg">${customMessage}</div>` : ""}
-    <div class="brand">HTTP 403 &middot; Protected by Rakshak Firewall</div>
+
+  <main class="card">
+
+    <div class="icon">
+      🔒
+    </div>
+
+    <h1>
+      Access Restricted
+    </h1>
+
+    <p class="description">
+      Your request has been blocked by the
+      website security system.
+    </p>
+
+    ${customMessage
+      ? `
+        <div class="custom-message">
+          ${customMessage}
+        </div>
+      `
+      : `
+        <div class="default-message">
+          This request has been blocked by
+          the website security system.
+          If you believe this was a mistake,
+          please contact the website administrator.
+        </div>
+      `
+    }
+
+    <div class="error-code">
+      HTTP 403 · Access Forbidden
+    </div>
+
+    <div class="brand">
+      Protected by Rakshak Firewall
+    </div>
+
   </main>
+
 </body>
-</html>`;
+</html>
+`;
+
     return new Response(html, {
       status: 403,
       headers: {
@@ -172,28 +314,44 @@ export default async function middleware(req, ctx) {
     });
   }
 
-  const ingestPromise = fetch(`${RAKSHAK_URL}/api/ingest`, {
+  // -------------------------------------------------------
+  // Visitor / attack logging
+  // -------------------------------------------------------
+
+  fetch(`${RAKSHAK_URL}/api/ingest`, {
     method: "POST",
+
     headers: {
       "Content-Type": "application/json",
-      "x-ingest-secret": secret,
-      "x-visitor-ip": visitorIp,
-      "x-visitor-country": visitorCountry,
-      "x-visitor-city": visitorCity,
+
+      "x-ingest-secret":
+        INGEST_SECRET,
+
+      "x-visitor-ip":
+        visitorIp,
+
+      "x-visitor-country":
+        visitorCountry,
+
+      "x-visitor-city":
+        visitorCity,
     },
+
     body: JSON.stringify({
       site_id: SITE_ID,
-      url: url.pathname + url.search,
-      method: req.method,
-      user_agent: req.headers.get("user-agent") || "",
+
+      url:
+        url.pathname +
+        url.search,
+
+      method:
+        req.method,
+
+      user_agent:
+        req.headers.get("user-agent") || "",
     }),
-    signal: AbortSignal.timeout(1500),
   }).catch(() => {});
 
-  if (ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(ingestPromise);
-  } else {
-    await ingestPromise;
-  }
-  return new Response(null, { headers: { "x-middleware-next": "1" } });
+  // Allow normal visitors
+  return;
 }
