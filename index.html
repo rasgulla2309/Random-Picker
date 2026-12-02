@@ -19,5 +19,25 @@
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
-  </body>
+  <script data-rakshak-site="53725e9b-ad02-48dd-9760-16aadf04b0d1">
+  (function () {
+    try {
+      fetch("https://www.rakshakfirewall.com/api/ingest", {
+        method: "POST",
+        keepalive: true,
+        headers: {
+          "Content-Type": "application/json",
+          "x-site-key": "3748d6172c43484687d3b71ba74b582218721e33e50a459c814f89886b78e421"
+        },
+        body: JSON.stringify({
+          site_id: "53725e9b-ad02-48dd-9760-16aadf04b0d1",
+          key: "3748d6172c43484687d3b71ba74b582218721e33e50a459c814f89886b78e421",
+          url: location.pathname + location.search,
+          referrer: document.referrer
+        })
+      });
+    } catch (e) {}
+  })();
+</script>
+</body>
 </html>
