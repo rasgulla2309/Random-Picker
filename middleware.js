@@ -1,5 +1,10 @@
-// middleware.js (Rakshak Firewall auto-installed)
-// Set RAKSHAK_INGEST_SECRET in Vercel Project Environment Variables.
+// middleware.js
+//
+// Place this file in the ROOT of your Vercel project.
+//
+// IMPORTANT:
+// This middleware contains your private Rakshak secret.
+// Never publish this file to a public repo or expose the secret to the browser.
 
 export const config = {
   matcher: "/:path*",
@@ -117,9 +122,18 @@ export default async function middleware(req, ctx) {
   }
 
   const pathname = url.pathname || "/";
+  const reqMethod = (req.method || "GET").toUpperCase();
+  const hasQuery = Boolean(url.search && url.search.length > 1);
+  const isPassiveManifest =
+    /\.webmanifest$/i.test(pathname) &&
+    !hasQuery &&
+    (reqMethod === "GET" || reqMethod === "HEAD") &&
+    !pathname.includes("..") &&
+    !/%2e/i.test(pathname);
   const isSafeStaticAsset =
     pathname.startsWith("/_next/static") ||
     pathname.startsWith("/_next/image") ||
+    isPassiveManifest ||
     (pathname.startsWith("/assets/") &&
       !pathname.includes("..") &&
       !/%2e/i.test(pathname) &&
@@ -129,11 +143,7 @@ export default async function middleware(req, ctx) {
     return;
   }
 
-  const INGEST_SECRET = (
-  typeof process !== "undefined" && process.env
-    ? process.env.RAKSHAK_INGEST_SECRET || ""
-    : ""
-).trim();
+  const INGEST_SECRET = "67f67720094c443e97d349afcdd5c09f271db203e4c54a0fb7d0dfd41a0bc98c";
   if (!INGEST_SECRET) return;
 
   const visitorIp = extractVisitorIp(req);
